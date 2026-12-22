@@ -192,30 +192,78 @@ impl Client {
             client,
         } = self;
 
-        let variables = get_un_merged_commits::Variables {
-            owner: owner.clone(),
-            repo: repo.clone(),
-            base: base.clone(),
-            head: head.clone(),
-        };
-
         let url = if host == "api.github.com" {
             format!("https://{host}/graphql")
         } else {
             format!("https://{host}/api/graphql")
         };
-        let request_body = GetUnMergedCommits::build_query(variables);
-        let response: GetUnMergedCommitsResponse = client
-            .post(&url)
-            .bearer_auth(token)
-            .json(&request_body)
-            .send()
-            .await?
-            .json()
-            .await?;
 
-        Ok(response)
+        // Fetch every page and fold all commit nodes into the first response.
+        let mut merged: Option<GetUnMergedCommitsResponse> = None;
+        let mut after: Option<String> = None;
+        loop {
+            let variables = get_un_merged_commits::Variables {
+                owner: owner.clone(),
+                repo: repo.clone(),
+                base: base.clone(),
+                head: head.clone(),
+                after: after.clone(),
+            };
+            let request_body = GetUnMergedCommits::build_query(variables);
+            let mut response: GetUnMergedCommitsResponse = client
+                .post(&url)
+                .bearer_auth(token)
+                .json(&request_body)
+                .send()
+                .await?
+                .json()
+                .await?;
+
+            let Some(commits) = commits_mut(&mut response) else {
+                // Errors or missing data: return what we have so the caller reports it.
+                return Ok(merged.unwrap_or(response));
+            };
+            let next = commits
+                .page_info
+                .has_next_page
+                .then(|| commits.page_info.end_cursor.clone())
+                .flatten();
+            let nodes = commits.nodes.take();
+
+            match merged.as_mut().and_then(commits_mut) {
+                Some(acc) => acc
+                    .nodes
+                    .get_or_insert_with(Vec::new)
+                    .extend(nodes.into_iter().flatten()),
+                None => {
+                    commits_mut(&mut response).unwrap().nodes = nodes;
+                    merged = Some(response);
+                }
+            }
+
+            match next {
+                Some(cursor) => after = Some(cursor),
+                None => return Ok(merged.unwrap()),
+            }
+        }
     }
+}
+
+fn commits_mut(
+    response: &mut GetUnMergedCommitsResponse,
+) -> Option<&mut get_un_merged_commits::GetUnMergedCommitsRepositoryRefCompareCommits> {
+    Some(
+        &mut response
+            .data
+            .as_mut()?
+            .repository
+            .as_mut()?
+            .ref_
+            .as_mut()?
+            .compare
+            .as_mut()?
+            .commits,
+    )
 }
 
 fn opt_ref<T>(opt: &Option<T>) -> Option<&T> {
